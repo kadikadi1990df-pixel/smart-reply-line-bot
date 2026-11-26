@@ -1,154 +1,141 @@
-require("dotenv").config();
-const express = require("express");
-const crypto = require("crypto");
-const { GoogleGenAI } = require("@google/genai");
+import express from 'express';
+import crypto from 'crypto';
+import axios from 'axios';
+import { GoogleGenAI } from '@google/genai';
 
 const app = express();
+const port = process.env.PORT || 10000;
 
-const PORT = process.env.PORT || 3000;
-const CHANNEL_SECRET = process.env.LINE_CHANNEL_SECRET;
-const CHANNEL_ACCESS_TOKEN = process.env.LINE_CHANNEL_ACCESS_TOKEN;
-const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
+const CHANNEL_SECRET = (process.env.LINE_CHANNEL_SECRET || '').trim();
+const CHANNEL_ACCESS_TOKEN = (process.env.LINE_CHANNEL_ACCESS_TOKEN || '').trim();
+const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
 
 const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
 
 app.use(
-  "/webhook",
-  express.raw({ type: "application/json" })
+  express.json({
+    verify: (req, _res, buf) => {
+      req.rawBody = buf;
+    },
+  })
 );
 
-function verifySignature(rawBodyBuffer, signature) {
-  if (!CHANNEL_SECRET || !signature) return false;
-  const hash = crypto
-    .createHmac("sha256", CHANNEL_SECRET)
-    .update(rawBodyBuffer)
-    .digest("base64");
+app.get('/', (_req, res) => {
+  res.status(200).send('Smart Reply Bot Webhook is running!');
+});
 
-  const hashBuf = Buffer.from(hash);
-  const sigBuf = Buffer.from(signature);
-  if (hashBuf.length !== sigBuf.length) return false;
-  return crypto.timingSafeEqual(hashBuf, sigBuf);
+function verifyLineSignature(req) {
+  const signature = req.get('x-line-signature');
+  if (!signature || !CHANNEL_SECRET || !req.rawBody) return false;
+
+  const hash = crypto
+    .createHmac('sha256', CHANNEL_SECRET)
+    .update(req.rawBody)
+    .digest('base64');
+
+  const sigBuf = Buffer.from(signature, 'utf8');
+  const hashBuf = Buffer.from(hash, 'utf8');
+  if (sigBuf.length !== hashBuf.length) return false;
+
+  return crypto.timingSafeEqual(sigBuf, hashBuf);
+}
+
+async function getLineAudioBase64(messageId) {
+  const response = await axios.get(
+    `https://api-data.line.me/v2/bot/message/${messageId}/content`,
+    {
+      headers: {
+        Authorization: `Bearer ${CHANNEL_ACCESS_TOKEN}`,
+      },
+      responseType: 'arraybuffer',
+    }
+  );
+
+  const mimeType = response.headers['content-type'] || 'audio/m4a';
+  const base64Data = Buffer.from(response.data).toString('base64');
+  return { mimeType, base64Data };
 }
 
 async function replyToLine(replyToken, text) {
-  const safeText = (text || "لم أتمكن من توليد رد حالياً.").slice(0, 4900);
+  const safeText = (text || 'عذراً، لم أتمكن من صياغة رد الآن.').slice(0, 4900);
 
-  const response = await fetch("https://api.line.me/v2/bot/message/reply", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${CHANNEL_ACCESS_TOKEN}`,
-    },
-    body: JSON.stringify({
+  await axios.post(
+    'https://api.line.me/v2/bot/message/reply',
+    {
       replyToken,
       messages: [
         {
-          type: "text",
+          type: 'text',
           text: safeText,
         },
       ],
-    }),
-  });
-
-  if (!response.ok) {
-    const errText = await response.text();
-    console.error("LINE reply error:", response.status, errText);
-  }
-}
-
-async function downloadLineAudio(messageId) {
-  const url = `https://api-data.line.me/v2/bot/message/${messageId}/content`;
-  const response = await fetch(url, {
-    headers: {
-      Authorization: `Bearer ${CHANNEL_ACCESS_TOKEN}`,
     },
-  });
-
-  if (!response.ok) {
-    throw new Error(`Failed to download audio: ${response.status}`);
-  }
-
-  const contentType = response.headers.get("content-type") || "audio/m4a";
-  const arrayBuffer = await response.arrayBuffer();
-  const base64Data = Buffer.from(arrayBuffer).toString("base64");
-
-  return { base64Data, mimeType: contentType };
-}
-
-async function handleTextMessage(userText) {
-  const result = await ai.models.generateContent({
-    model: "gemini-2.5-flash",
-    contents: userText,
-    config: {
-      systemInstruction:
-        "أنت مساعد ذكي مفيد ومختصر. أجب بنفس لغة المستخدم بوضوح واحترافية.",
-    },
-  });
-
-  return result.text;
-}
-
-async function handleAudioMessage(messageId) {
-  const { base64Data, mimeType } = await downloadLineAudio(messageId);
-
-  const result = await ai.models.generateContent({
-    model: "gemini-2.5-flash",
-    contents: [
-      {
-        inlineData: {
-          data: base64Data,
-          mimeType,
-        },
+    {
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${CHANNEL_ACCESS_TOKEN}`,
       },
-      "استمع إلى هذه الرسالة الصوتية وأجب عليها مباشرة بوضوح وبنفس لغة المتحدث.",
-    ],
-  });
-
-  return result.text;
+    }
+  );
 }
 
-app.post("/webhook", async (req, res) => {
+app.post('/webhook', async (req, res) => {
   try {
-    const signature = req.get("x-line-signature");
-    const rawBody = req.body;
-
-    if (!verifySignature(rawBody, signature)) {
-      return res.status(401).send("Invalid signature");
+    if (!verifyLineSignature(req)) {
+      console.error('Invalid LINE signature');
+      return res.status(401).send('Invalid signature');
     }
 
-    const payload = JSON.parse(rawBody.toString("utf8"));
-    const events = payload.events || [];
+    const events = req.body.events || [];
+    res.status(200).send('OK');
 
-    await Promise.all(
-      events.map(async (event) => {
-        if (event.type !== "message" || !event.replyToken) return;
+    for (const event of events) {
+      if (event.type !== 'message' || !event.replyToken) continue;
 
-        if (event.message.type === "text") {
-          const replyText = await handleTextMessage(event.message.text);
-          await replyToLine(event.replyToken, replyText);
-        } else if (event.message.type === "audio") {
-          const replyText = await handleAudioMessage(event.message.id);
-          await replyToLine(event.replyToken, replyText);
+      try {
+        let geminiContents;
+
+        if (event.message.type === 'text') {
+          geminiContents = event.message.text;
+        } else if (event.message.type === 'audio') {
+          const { mimeType, base64Data } = await getLineAudioBase64(event.message.id);
+          geminiContents = [
+            {
+              inlineData: {
+                mimeType,
+                data: base64Data,
+              },
+            },
+            'استمع إلى هذه الرسالة الصوتية وأجب عليها بوضوح وباللغة نفسها التي يتحدث بها المستخدم.',
+          ];
         } else {
-          await replyToLine(
-            event.replyToken,
-            "أدعم حالياً الرسائل النصية والصوتية فقط."
-          );
+          await replyToLine(event.replyToken, 'يمكنني الرد على الرسائل النصية والصوتية حالياً.');
+          continue;
         }
-      })
-    );
 
-    return res.status(200).send("OK");
-  } catch (error) {
-    console.error("Webhook error:", error);
-    return res.status(500).send("Internal Server Error");
+        const response = await ai.models.generateContent({
+          model: 'gemini-2.5-flash',
+          contents: geminiContents,
+        });
+
+        await replyToLine(event.replyToken, response.text);
+      } catch (eventError) {
+        console.error('Event handling error:', eventError?.response?.data || eventError.message || eventError);
+        try {
+          await replyToLine(event.replyToken, 'حدث خطأ أثناء معالجة طلبك، يرجى المحاولة مرة أخرى.');
+        } catch (replyErr) {
+          console.error('Failed to send error message to LINE:', replyErr.message);
+        }
+      }
+    }
+  } catch (err) {
+    console.error('Webhook error:', err.message || err);
+    if (!res.headersSent) {
+      res.status(500).send('Webhook error');
+    }
   }
 });
 
-app.get("/", (req, res) => {
-  res.send("Smart Reply Bot Webhook is running!");
-});
-
-app.listen(PORT, () => {
-  console.log(`Server listening on port ${PORT}`);
+app.listen(port, () => {
+  console.log(`Server listening on port ${port}`);
 });
